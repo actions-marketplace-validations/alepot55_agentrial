@@ -5,6 +5,48 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- The step named as the cause of the failures could change from a run to the next when several
+  actions were equally common ([#14](https://github.com/alepot55/agentrial/pull/14), by [DX39062](https://github.com/DX39062)).
+
+## [0.3.0] - 2026-12-28
+
+### Added
+- Each test case gets a verdict from its confidence interval: pass, fail, or unsure when the
+  threshold falls inside the interval. For an unsure one the output estimates how many trials
+  would settle it. The verdict is also in the JSON report.
+- `agentrial run --strict` fails when a test case is unsure.
+- `agentrial run --until-sure` stops each test case once there is enough evidence, with a test that
+  can be read after every trial.
+- `examples/noise_floor`: how far the score of 67 systems on Terminal-Bench 2.0 moves between two
+  runs with no change.
+- `agentrial compare` reads the results of other tools: Inspect logs, promptfoo exports,
+  Harbor job results, JUnit XML and CSV files. It also says the smallest measured drop that would have counted.
+
+### Changed
+- A suite fails when one test case is below the threshold beyond doubt, even if the average of
+  the suite is above it.
+- `agentrial run` exits with 2 when a suite cannot be loaded. It printed an error and exited
+  with 0.
+- `agentrial snapshot check` exits with 2 when a suite has no snapshot. It exited with 0.
+- `agentrial compare` uses an exact test over all the test cases, and Fisher's test on each one. It
+  called a regression any fall of more than 10 points.
+- The results table fits in 80 columns.
+- The GitHub action installs the version of its own tag, and its comment has the verdict of each test.
+  It installed the latest release.
+
+### Fixed
+- `trials` in a suite file was ignored on the command line, and `threshold` in `agentrial.yml`
+  was ignored everywhere. The order is now command line, suite file, `agentrial.yml`, default.
+  A `Suite` built in Python uses its own `trials`, 10 if it does not set them.
+- `snapshot update`, `snapshot check` and `pareto` crashed with `--config`.
+- The `config` input of the GitHub action was ignored.
+- The links and the pictures of the README did not work on PyPI.
+- The Pydantic AI adapter failed on every trial with version 0.6 and later.
+- The smolagents adapter recorded no steps with version 1.21 and later.
+
 ## [0.2.0] - 2026-02-06
 
 ### Added

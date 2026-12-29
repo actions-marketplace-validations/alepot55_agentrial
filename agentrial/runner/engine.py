@@ -15,6 +15,7 @@ from agentrial.metrics.statistical import (
     wilson_confidence_interval,
 )
 from agentrial.metrics.trajectory import attribute_failures
+from agentrial.metrics.verdict import Verdict, decide, decide_so_far
 from agentrial.types import (
     AgentInput,
     AgentOutput,
@@ -72,6 +73,7 @@ class MultiTrialEngine:
         trials: int = 10,
         parallel: int = 1,
         show_progress: bool = True,
+        until_sure: bool = False,
     ) -> None:
         """Initialize the engine.
 
@@ -79,10 +81,13 @@ class MultiTrialEngine:
             trials: Number of trials per test case.
             parallel: Number of parallel workers (not implemented in MVP).
             show_progress: Whether to show progress bars during execution.
+            until_sure: Stop each test case as soon as its verdict is certain
+                enough. ``trials`` is then the most it can run.
         """
         self.trials = trials
         self.parallel = parallel
         self.show_progress = show_progress
+        self.until_sure = until_sure
         self._progress: Progress | None = None
         self._current_task_id: int | None = None
         self._current_test_index: int = 0
@@ -190,17 +195,20 @@ class MultiTrialEngine:
         self,
         agent: Callable[[AgentInput], AgentOutput],
         test_case: TestCase,
+        threshold: float | None = None,
     ) -> EvalResult:
         """Run all trials for a test case and compute statistics.
 
         Args:
             agent: The agent callable.
             test_case: The test case to evaluate.
+            threshold: Lowest acceptable pass rate. Needed to stop early.
 
         Returns:
             EvalResult with pass rate, CI, and metrics.
         """
         trials: list[TrialResult] = []
+        verdict: Verdict | None = None
 
         for i in range(self.trials):
             logger.debug("Running trial %d/%d for %s", i + 1, self.trials, test_case.name)
@@ -218,6 +226,14 @@ class MultiTrialEngine:
                     advance=1,
                     description=f"{test_progress} {test_case.name} trial {i + 1}/{self.trials}",
                 )
+            if self.until_sure and threshold is not None:
+                verdict = decide_so_far(sum(t.passed for t in trials), len(trials), threshold)
+                if verdict is not Verdict.UNSURE:
+                    break
+
+        # Trials that were not needed count as done in the progress bar
+        if self._progress is not None and self._current_task_id is not None:
+            self._progress.update(self._current_task_id, advance=self.trials - len(trials))
 
         # Compute basic metrics
         metrics = compute_basic_metrics(trials)
@@ -251,6 +267,7 @@ class MultiTrialEngine:
             latency_ci=latency_ci,
             mean_tokens=metrics["mean_tokens"],
             failure_attribution=failure_attribution,
+            verdict=verdict.value if verdict else None,
         )
 
     def run_suite(
@@ -289,7 +306,7 @@ class MultiTrialEngine:
                 for idx, test_case in enumerate(suite.cases):
                     self._current_test_index = idx + 1
                     logger.info("Evaluating test case: %s", test_case.name)
-                    result = self.run_test_case(agent, test_case)
+                    result = self.run_test_case(agent, test_case, suite.threshold)
                     results.append(result)
                 self._progress = None
                 self._current_task_id = None
@@ -298,7 +315,7 @@ class MultiTrialEngine:
         else:
             for test_case in suite.cases:
                 logger.info("Evaluating test case: %s", test_case.name)
-                result = self.run_test_case(agent, test_case)
+                result = self.run_test_case(agent, test_case, suite.threshold)
                 results.append(result)
 
         total_duration_ms = (time.time() - start_time) * 1000
@@ -310,7 +327,16 @@ class MultiTrialEngine:
         overall_pass_rate = total_passed / total_trials if total_trials > 0 else 0.0
         overall_ci = wilson_confidence_interval(total_passed, total_trials)
 
-        passed = overall_pass_rate >= suite.threshold
+        for result in results:
+            if result.verdict is None:
+                result.verdict = decide(result.pass_rate_ci, suite.threshold).value
+
+        # A failing test case must not hide behind the average of the others
+        passed = bool(results) and not any(r.verdict == Verdict.FAILED.value for r in results)
+        if not self.until_sure:
+            # When cases stop early they have different numbers of trials, and
+            # the average leans towards those that were hard to settle
+            passed = passed and overall_pass_rate >= suite.threshold
 
         return SuiteResult(
             suite=suite,

@@ -8,11 +8,11 @@ from pathlib import Path
 import click
 import yaml
 from rich.console import Console
+from rich.markup import escape
 
 from agentrial import __version__
 from agentrial.config import discover_test_files, load_config, load_suite
 from agentrial.reporters.json_report import (
-    compare_reports,
     export_json,
     load_json_report,
     save_json_report,
@@ -69,14 +69,24 @@ def main(ctx: click.Context, verbose: bool) -> None:
 @click.option(
     "-n",
     "--trials",
-    type=int,
-    help="Number of trials per test case (overrides config)",
+    type=click.IntRange(min=1),
+    help="Number of trials per test case (overrides suite and config)",
 )
 @click.option(
     "-t",
     "--threshold",
     type=float,
-    help="Minimum pass rate threshold (overrides config)",
+    help="Minimum pass rate threshold (overrides suite and config)",
+)
+@click.option(
+    "--until-sure",
+    is_flag=True,
+    help="Stop each test case once its verdict is sure. --trials is then the limit",
+)
+@click.option(
+    "--strict",
+    is_flag=True,
+    help="Fail when the trials are too few to tell if a test case passes",
 )
 @click.option(
     "-o",
@@ -119,6 +129,8 @@ def run(
     config_path: str | None,
     trials: int | None,
     threshold: float | None,
+    until_sure: bool,
+    strict: bool,
     output_path: str | None,
     json_output: bool,
     flamegraph: bool,
@@ -137,17 +149,18 @@ def run(
 
         agentrial run --trials 20 --threshold 0.9
 
+        agentrial run --until-sure --trials 100
+
         agentrial run -o results.json
+
+    Exit codes: 0 if every suite passed, 1 if one failed, 2 if one could not
+    be loaded and so was never tested.
     """
     verbose = ctx.obj.get("verbose", False)
 
     # Load configuration
     cfg_path = Path(config_path) if config_path else None
     config = load_config(cfg_path)
-
-    # Override with CLI options
-    effective_trials = trials or config.trials
-    _ = threshold or config.threshold  # Used by suite override below
 
     # Find test files
     if test_path:
@@ -183,34 +196,42 @@ def run(
     # Run each suite
     all_results = []
     total_passed = True
+    not_run: list[Path] = []
 
     for test_file in test_files:
         console.print(f"\n[bold]Running:[/bold] {test_file}")
 
         try:
-            suite = load_suite(test_file)
+            suite = load_suite(test_file, config)
         except yaml.YAMLError as e:
             console.print(f"[red]YAML parse error in {test_file}:[/red]")
             console.print(f"  {e}")
             console.print("[dim]Hint: check indentation and quoting in your YAML file.[/dim]")
+            not_run.append(test_file)
             continue
         except ValueError as e:
             console.print(f"[red]Invalid test file {test_file}: {e}[/red]")
             console.print(
                 "[dim]Hint: ensure your YAML has 'suite', 'agent', and 'cases' fields.[/dim]"
             )
+            not_run.append(test_file)
             continue
         except Exception as e:
             console.print(f"[red]Error loading {test_file}: {e}[/red]")
+            not_run.append(test_file)
             continue
 
         # Override suite settings
-        if threshold:
+        if trials is not None:
+            suite.trials = trials
+        if threshold is not None:
             suite.threshold = threshold
 
         # Create engine and run
         # Disable progress bar for JSON output to avoid interfering with stdout
-        engine = MultiTrialEngine(trials=effective_trials, show_progress=not json_output)
+        engine = MultiTrialEngine(
+            trials=suite.trials, show_progress=not json_output, until_sure=until_sure
+        )
 
         # Ensure cwd is in path for agent imports
         _ensure_cwd_in_path()
@@ -234,12 +255,13 @@ def run(
                     "  3. Does the module have import errors? "
                     f"Try: python -c \"import {agent_module}\""
                 )
+            not_run.append(test_file)
             continue
 
         suite_result = engine.run_suite(agent, suite)
         all_results.append(suite_result)
 
-        if not suite_result.passed:
+        if not suite_result.passed or (strict and suite_result.unsure):
             total_passed = False
 
         # Print results
@@ -248,7 +270,7 @@ def run(
 
             print(json.dumps(export_json(suite_result), indent=2))
         else:
-            print_results(suite_result, verbose=verbose)
+            print_results(suite_result, verbose=verbose, strict=strict)
 
         # Show flame graph if requested
         if flamegraph and not json_output:
@@ -318,62 +340,79 @@ def run(
             save_json_report(suite_result, output_path)
             console.print(f"[dim]Report saved to {output_path}[/dim]")
 
+    if not_run:
+        console.print(f"\n[red]{len(not_run)} test file(s) could not be run:[/red]")
+        for test_file in not_run:
+            console.print(f"  {test_file}")
+        sys.exit(2)
+
     # Exit with appropriate code
     sys.exit(0 if total_passed else 1)
 
 
 @main.command()
-@click.argument("current_path", type=click.Path(exists=True))
+@click.argument("current_paths", type=click.Path(exists=True), nargs=-1, required=True)
 @click.option(
     "-b",
     "--baseline",
-    "baseline_path",
+    "baseline_paths",
     type=click.Path(exists=True),
     required=True,
-    help="Path to baseline JSON report",
+    multiple=True,
+    help="Results to compare with. Repeat it to add the trials of several files",
 )
-@click.pass_context
+@click.option("--scorer", help="Scorer to read, for Inspect logs with more than one")
+@click.option(
+    "--pass-score",
+    type=float,
+    default=1.0,
+    show_default=True,
+    help="Lowest numeric score that counts as a pass, for Inspect and Harbor",
+)
+@click.option(
+    "--alpha",
+    type=click.FloatRange(0, 1, min_open=True, max_open=True),
+    default=0.05,
+    show_default=True,
+    help="Significance level",
+)
 def compare(
-    ctx: click.Context,
-    current_path: str,
-    baseline_path: str,
+    current_paths: tuple[str, ...],
+    baseline_paths: tuple[str, ...],
+    scorer: str | None,
+    pass_score: float,
+    alpha: float,
 ) -> None:
-    """Compare current results against a baseline.
+    """Tell a regression from noise, given the results of two runs.
 
-    Detects statistically significant regressions in pass rate.
+    Reads agentrial reports, Inspect logs, promptfoo JSON exports, Harbor job
+    results, JUnit XML and CSV files with the columns case and passed. Several files on one side
+    are one run.
+
+    Exit codes: 0 if nothing got worse beyond chance, 1 if something did, 2 if
+    the files cannot be compared.
 
     Examples:
 
         agentrial compare results.json --baseline baseline.json
+
+        agentrial compare new-1.xml new-2.xml -b old-1.xml -b old-2.xml
     """
-    current = load_json_report(current_path)
-    baseline = load_json_report(baseline_path)
+    from agentrial.comparison import compare_runs
+    from agentrial.importers import load_counts
+    from agentrial.reporters.comparison_report import print_run_comparison
 
-    comparison = compare_reports(current, baseline)
+    try:
+        new = load_counts(current_paths, scorer, pass_score)
+        old = load_counts(baseline_paths, scorer, pass_score)
+        comparison = compare_runs(new, old, alpha)
+    except (ValueError, KeyError, TypeError) as e:
+        # KeyError and TypeError: the right format, with a part missing
+        console.print(f"[red]Cannot compare:[/red] {escape(str(e))}", soft_wrap=True)
+        sys.exit(2)
 
-    # Print comparison
-    console.print(f"\n[bold]Comparison: {current_path} vs {baseline_path}[/bold]")
-    console.print(f"Overall delta: {comparison['overall_delta']:+.1%}")
-
-    if comparison["current_passed"] and not comparison["baseline_passed"]:
-        console.print("[green]Status improved from FAIL to PASS[/green]")
-    elif not comparison["current_passed"] and comparison["baseline_passed"]:
-        console.print("[red]Status regressed from PASS to FAIL[/red]")
-
-    # Check for regressions
-    regressions = [c for c in comparison["comparisons"] if c["status"] == "regression"]
-    if regressions:
-        console.print(f"\n[red]Found {len(regressions)} regression(s):[/red]")
-        for r in regressions:
-            msg = (
-                f"  - {r['test_case']}: {r['baseline_pass_rate']:.1%} -> "
-                f"{r['current_pass_rate']:.1%} ({r['delta']:+.1%})"
-            )
-            console.print(msg)
-        sys.exit(1)
-
-    console.print("[green]No regressions detected.[/green]")
-    sys.exit(0)
+    print_run_comparison(comparison, new, old, console)
+    sys.exit(1 if comparison.regression else 0)
 
 
 @main.command()
@@ -702,7 +741,7 @@ def snapshot() -> None:
 
 @snapshot.command("update")
 @click.argument("test_path", type=click.Path(exists=True), required=False)
-@click.option("-n", "--trials", type=int, default=None, help="Number of trials")
+@click.option("-n", "--trials", type=click.IntRange(min=1), default=None, help="Number of trials")
 @click.option(
     "-c", "--config", "cfg_path", type=click.Path(exists=True), help="Config file path"
 )
@@ -716,8 +755,7 @@ def snapshot_update(
     """Run tests and save results as a new snapshot baseline."""
     from agentrial.snapshots import create_snapshot, save_snapshot
 
-    config = load_config(cfg_path)
-    effective_trials = trials or config.trials
+    config = load_config(Path(cfg_path) if cfg_path else None)
 
     test_files = _resolve_test_files(test_path)
     if not test_files:
@@ -727,8 +765,10 @@ def snapshot_update(
     _ensure_cwd_in_path()
     for test_file in test_files:
         console.print(f"\n[bold]Running:[/bold] {test_file}")
-        suite = load_suite(test_file)
-        engine = MultiTrialEngine(trials=effective_trials)
+        suite = load_suite(test_file, config)
+        if trials is not None:
+            suite.trials = trials
+        engine = MultiTrialEngine(trials=suite.trials)
         agent = load_agent(suite.agent)
         suite_result = engine.run_suite(agent, suite)
         snap = create_snapshot(suite_result)
@@ -738,14 +778,17 @@ def snapshot_update(
 
 @snapshot.command("check")
 @click.argument("test_path", type=click.Path(exists=True), required=False)
-@click.option("-n", "--trials", type=int, default=None, help="Number of trials")
+@click.option("-n", "--trials", type=click.IntRange(min=1), default=None, help="Number of trials")
 @click.option(
     "-c", "--config", "cfg_path", type=click.Path(exists=True), help="Config file path"
 )
 def snapshot_check(
     test_path: str | None, trials: int | None, cfg_path: str | None
 ) -> None:
-    """Run tests and compare against existing snapshot."""
+    """Run tests and compare against existing snapshot.
+
+    Exits with 1 if a pass rate fell, and with 2 if a suite has no snapshot.
+    """
     from agentrial.snapshots import (
         compare_with_snapshot,
         find_snapshot,
@@ -753,8 +796,7 @@ def snapshot_check(
         print_snapshot_comparison,
     )
 
-    config = load_config(cfg_path)
-    effective_trials = trials or config.trials
+    config = load_config(Path(cfg_path) if cfg_path else None)
 
     test_files = _resolve_test_files(test_path)
     if not test_files:
@@ -763,10 +805,13 @@ def snapshot_check(
 
     _ensure_cwd_in_path()
     any_regression = False
+    any_missing = False
     for test_file in test_files:
         console.print(f"\n[bold]Running:[/bold] {test_file}")
-        suite = load_suite(test_file)
-        engine = MultiTrialEngine(trials=effective_trials)
+        suite = load_suite(test_file, config)
+        if trials is not None:
+            suite.trials = trials
+        engine = MultiTrialEngine(trials=suite.trials)
         agent = load_agent(suite.agent)
         suite_result = engine.run_suite(agent, suite)
 
@@ -776,6 +821,7 @@ def snapshot_check(
                 f"[yellow]No snapshot found for '{suite.name}'. "
                 f"Run 'agentrial snapshot update' first.[/yellow]"
             )
+            any_missing = True
             continue
 
         snap = load_snapshot(snap_path)
@@ -784,6 +830,8 @@ def snapshot_check(
         if not comparison.overall_passed:
             any_regression = True
 
+    if any_missing:
+        sys.exit(2)
     sys.exit(1 if any_regression else 0)
 
 
@@ -848,7 +896,7 @@ def security_scan(mcp_config: str, output_path: str | None) -> None:
     required=True,
     help="Comma-separated list of model names",
 )
-@click.option("-n", "--trials", type=int, default=None, help="Trials per model")
+@click.option("-n", "--trials", type=click.IntRange(min=1), default=None, help="Trials per model")
 @click.option(
     "-c", "--config", "cfg_path", type=click.Path(exists=True), help="Config file path"
 )
@@ -863,8 +911,7 @@ def pareto_cmd(
     """
     from agentrial.pareto import analyze_from_results, print_pareto
 
-    config = load_config(cfg_path)
-    effective_trials = trials or config.trials
+    config = load_config(Path(cfg_path) if cfg_path else None)
 
     model_list = [m.strip() for m in models.split(",")]
     test_files = _resolve_test_files(test_path)
@@ -874,11 +921,13 @@ def pareto_cmd(
 
     _ensure_cwd_in_path()
     test_file = test_files[0]
-    suite = load_suite(test_file)
+    suite = load_suite(test_file, config)
+    if trials is not None:
+        suite.trials = trials
 
     console.print(
         f"[bold]Pareto analysis:[/bold] {suite.name} with "
-        f"{len(model_list)} models x {effective_trials} trials"
+        f"{len(model_list)} models x {suite.trials} trials"
     )
 
     model_results = {}
@@ -887,14 +936,14 @@ def pareto_cmd(
         # Inject model name into each test case's context
         for case in suite.cases:
             case.input.context["model"] = model_name
-        engine = MultiTrialEngine(trials=effective_trials, show_progress=False)
+        engine = MultiTrialEngine(trials=suite.trials, show_progress=False)
         agent = load_agent(suite.agent)
         result = engine.run_suite(agent, suite)
         model_results[model_name] = {
             "pass_rate": result.overall_pass_rate,
             "mean_cost": result.total_cost / max(len(result.results), 1),
             "mean_latency_ms": result.total_duration_ms / max(len(result.results), 1),
-            "trials": effective_trials,
+            "trials": suite.trials,
         }
 
     pareto_result = analyze_from_results(model_results)
